@@ -1510,5 +1510,164 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("请选择", text, "弹了菜单 —— 参数没转发到 CLI")
 
 
+class PluginJsonOutputTests(unittest.TestCase):
+    """`plugins --format json` —— 给 AI / 脚本读的插件占用。
+
+    这块坏起来是静默的：字段改名、类型从 int 变 str、或者在用版本被算进
+    「可清理」，人眼看文本输出一切正常，脚本那边已经算错账了。所以断言键名
+    和数值关系，不只断言「能 json.loads」。
+
+    另外钉住一条红线：--format json 不允许和写操作同用。否则调用方以为
+    只是读一眼，实际已经删了目录。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.orig_home = mod.APP_HOME
+        mod.APP_HOME = self.tmp
+        self.cache = os.path.join(self.tmp, "plugins", "cache")
+        os.makedirs(self.cache, exist_ok=True)
+
+    def tearDown(self):
+        mod.APP_HOME = self.orig_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _version(self, marketplace, plugin, version, size=64, orphaned=False):
+        d = os.path.join(self.cache, marketplace, plugin, version)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "payload.bin"), "wb") as f:
+            f.write(b"\0" * size)
+        if orphaned:
+            with open(os.path.join(d, ".orphaned_at"), "w") as f:
+                f.write("1700000000000")
+        return d
+
+    def _manifest(self, mapping):
+        path = os.path.join(self.tmp, "plugins", "installed_plugins.json")
+        plugins = {}
+        for key, version in mapping.items():
+            plugin, marketplace = key.split("@", 1)
+            plugins[key] = [{
+                "scope": "user",
+                "installPath": os.path.join(self.cache, marketplace, plugin, version),
+                "version": version,
+            }]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "plugins": plugins}, f)
+
+    def _args(self, **over):
+        from types import SimpleNamespace
+        base = dict(format="json", clean=False, disable=None, enable=None,
+                    purge=None, only=None, dry_run=True, yes=False,
+                    skip_process_check=False)
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def _run(self, **over):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mod.cmd_plugins(self._args(**over))
+        return json.loads(buf.getvalue())
+
+    def test_json_shape_and_counts(self):
+        """字段名与计数必须和文本模式对得上。"""
+        self._version("mkt", "demo", "2.0.0", size=100)
+        self._version("mkt", "demo", "1.0.0", size=40, orphaned=True)
+        self._version("mkt", "ghost", "0.1.0", size=10)
+        self._manifest({"demo@mkt": "2.0.0"})
+
+        d = self._run()
+
+        self.assertEqual(d["tool"], "wbclean")
+        for key in ("version", "build", "generated_at", "cache_dir"):
+            self.assertIn(key, d, "缺字段 %s，下游解析会 KeyError" % key)
+
+        s = d["summary"]
+        self.assertEqual(s["plugins"], 2)
+        self.assertEqual(s["versions"], 3)
+        self.assertEqual(s["live"], 1)
+        self.assertEqual(s["orphan"], 1)
+        self.assertEqual(s["stale"], 1)
+
+        # 体积不写死具体字节数：目录里除了 payload 还有 .orphaned_at 标记，
+        # entry_size 会把它们一起算。断言的是不变式，不是某个魔数。
+        all_versions = [v for p in d["plugins"] for v in p["versions"]]
+        self.assertEqual(s["bytes_live"],
+                         sum(v["bytes"] for v in all_versions if v["state"] == "live"))
+        self.assertEqual(s["bytes_reclaimable"],
+                         sum(v["bytes"] for v in all_versions if v["state"] != "live"))
+        self.assertEqual(s["bytes_total"], s["bytes_live"] + s["bytes_reclaimable"])
+        self.assertGreater(s["bytes_reclaimable"], 0)
+
+        self.assertEqual([p["key"] for p in d["plugins"]],
+                         ["demo@mkt", "ghost@mkt"], "插件必须按键排序，否则 diff 不稳定")
+        demo = d["plugins"][0]
+        for key in ("plugin", "marketplace", "enabled", "live_versions",
+                    "bytes_total", "bytes_live", "bytes_reclaimable", "versions"):
+            self.assertIn(key, demo)
+        self.assertEqual(demo["live_versions"], ["2.0.0"])
+
+    def test_version_rows_carry_state_and_are_int(self):
+        """每个版本行要能独立判断状态，体积必须是数字而不是字符串。"""
+        self._version("mkt", "demo", "2.0.0", size=100)
+        self._version("mkt", "demo", "1.0.0", size=40, orphaned=True)
+        self._manifest({"demo@mkt": "2.0.0"})
+
+        d = self._run()
+        versions = {v["version"]: v for v in d["plugins"][0]["versions"]}
+
+        self.assertEqual(versions["2.0.0"]["state"], "live")
+        self.assertEqual(versions["1.0.0"]["state"], "orphan")
+        self.assertEqual(versions["1.0.0"]["orphan_marker"], "1700000000000")
+        self.assertIsNone(versions["2.0.0"]["orphan_marker"])
+        for v in versions.values():
+            self.assertIsInstance(v["bytes"], int)
+            self.assertTrue(v["path"])
+
+    def test_live_bytes_never_counted_as_reclaimable(self):
+        """在用版本的体积绝不能进 bytes_reclaimable —— 脚本会照着删。"""
+        self._version("mkt", "demo", "2.0.0", size=500)
+        self._version("mkt", "demo", "1.0.0", size=30, orphaned=True)
+        self._manifest({"demo@mkt": "2.0.0"})
+
+        d = self._run()
+        versions = {v["version"]: v for v in d["plugins"][0]["versions"]}
+        live_bytes = versions["2.0.0"]["bytes"]
+        dead_bytes = versions["1.0.0"]["bytes"]
+
+        self.assertEqual(d["summary"]["bytes_live"], live_bytes)
+        self.assertEqual(d["summary"]["bytes_reclaimable"], dead_bytes)
+        self.assertGreater(live_bytes, dead_bytes)
+        # 最要命的一条：可清理量必须小于总量，说明在用那份没被算进去
+        self.assertLess(d["summary"]["bytes_reclaimable"],
+                        d["summary"]["bytes_total"])
+
+    def test_empty_cache_still_returns_json(self):
+        """没有插件缓存也要给合法 JSON，不能退回人话 —— 否则脚本会解析失败。"""
+        d = self._run()
+
+        self.assertEqual(d["plugins"], [])
+        self.assertEqual(d["marketplace_sources"], [])
+        self.assertEqual(d["summary"]["versions"], 0)
+        self.assertEqual(d["summary"]["bytes_reclaimable"], 0)
+
+    def test_refuses_to_mix_with_write_flags(self):
+        """--format json 配写操作必须报错退出，不能静默删。"""
+        self._version("mkt", "demo", "1.0.0", size=10, orphaned=True)
+        self._manifest({})
+
+        for flag in ("clean", "disable", "enable", "purge"):
+            with self.subTest(flag=flag):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.cmd_plugins(self._args(**{flag: True if flag == "clean" else ["x"]}))
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertIn("只用于查看", buf.getvalue())
+
+        self.assertTrue(os.path.isdir(os.path.join(self.cache, "mkt", "demo", "1.0.0")),
+                        "报错了却把目录删了 —— 护栏顺序错了")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
