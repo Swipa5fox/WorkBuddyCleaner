@@ -61,7 +61,7 @@ from types import SimpleNamespace
 VERSION = "1.5"
 # 同一个版本号可能被重新构建过（修 bug 但不改对外版本），
 # 带上构建日期，用户反馈问题时才能分清跑的是哪一版。
-BUILD = "2026-11-26"
+BUILD = "2026-12-06"
 
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -2325,6 +2325,77 @@ def removable_plugin_rows(rows):
     return [r for r in rows if r["state"] in ("orphan", "stale")]
 
 
+def build_plugins_report(rows, summary, cache_dir):
+    """把插件扫描结果整理成机器可读结构（供 `plugins --format json`）。
+
+    顶层字段与 `report` 命令保持同一套（tool / version / build / generated_at），
+    下游脚本可以用一份解析逻辑吃两个命令的输出。
+
+    只描述状态，不含任何写操作意图 —— 可清理量单独放在 bytes_reclaimable，
+    别让调用方从 versions 里自己加总：在用版本一旦被算进去，脚本就会误删。
+    """
+    grouped = {}
+    for r in rows:
+        rec = grouped.get(r["key"])
+        if rec is None:
+            rec = grouped[r["key"]] = {
+                "key": r["key"],
+                "plugin": r["plugin"],
+                "marketplace": r["marketplace"],
+                "enabled": r["enabled"],
+                "live_versions": sorted(r["live_versions"]),
+                "bytes_total": 0,
+                "bytes_live": 0,
+                "bytes_reclaimable": 0,
+                "versions": [],
+            }
+        rec["bytes_total"] += r["size"]
+        if r["state"] == "live":
+            rec["bytes_live"] += r["size"]
+        else:
+            rec["bytes_reclaimable"] += r["size"]
+        rec["versions"].append({
+            "version": r["version"],
+            "state": r["state"],
+            "bytes": r["size"],
+            "path": r["path"],
+            "orphan_marker": r.get("marker"),
+        })
+
+    plugins = []
+    for key in sorted(grouped):
+        rec = grouped[key]
+        rec["versions"].sort(key=lambda v: v["version"])
+        plugins.append(rec)
+
+    sources = []
+    for mp in sorted({r["marketplace"] for r in rows}):
+        size = marketplace_source_size(mp)
+        if size > 0:
+            sources.append({"marketplace": mp, "bytes": size})
+
+    return {
+        "tool": "wbclean",
+        "version": VERSION,
+        "build": BUILD,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "cache_dir": cache_dir,
+        "summary": {
+            "plugins": len(plugins),
+            "versions": len(rows),
+            "live": summary["live"],
+            "orphan": summary["orphan"],
+            "stale": summary["stale"],
+            "bytes_total": (summary["live_size"] + summary["orphan_size"]
+                            + summary["stale_size"]),
+            "bytes_live": summary["live_size"],
+            "bytes_reclaimable": summary["orphan_size"] + summary["stale_size"],
+        },
+        "plugins": plugins,
+        "marketplace_sources": sources,
+    }
+
+
 def update_enabled_plugins(changes):
     """按 {插件键: bool} 改写 settings.json 里的 enabledPlugins。
 
@@ -2409,6 +2480,18 @@ def cmd_plugins(args):
     """查看插件占用、清理旧版本残留、禁用 / 启用插件。"""
     rows, summary = scan_plugins()
     root = os.path.join(plugins_root(), "cache")
+
+    if getattr(args, "format", "text") == "json":
+        # JSON 只描述状态。和写操作混用会让人以为「只是看一眼」，
+        # 实际已经删了东西 —— 直接拒绝，别给歧义留口子。
+        write_flags = [n for n in ("clean", "disable", "enable", "purge")
+                       if getattr(args, n, None)]
+        if write_flags:
+            die("--format json 只用于查看，不能与 %s 同用"
+                % " / ".join("--" + n for n in write_flags))
+        print(json.dumps(build_plugins_report(rows, summary, root),
+                         ensure_ascii=False, indent=2))
+        return
 
     if not rows:
         print()
@@ -2933,6 +3016,8 @@ def build_parser():
     sp.set_defaults(func=cmd_cache)
 
     sp = sub.add_parser("plugins", help="插件治理：清理旧版本、禁用 / 启用插件")
+    sp.add_argument("--format", choices=("text", "json"), default="text",
+                    help="输出格式（默认 text；json 只用于查看，不能和写操作同用）")
     sp.add_argument("--clean", action="store_true",
                     help="清理旧版本残留（默认只显示占用）")
     sp.add_argument("--only", metavar="NAME",

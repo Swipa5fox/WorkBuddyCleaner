@@ -263,6 +263,7 @@ wbclean.bat clean --dry-run →  等同 wbclean clean --dry-run
 | `wbclean stats` | 磁盘占用明细 | 否 |
 | `wbclean cache` | 查看缓存与日志占用 | 否 |
 | `wbclean plugins` | 查看插件占用与旧版本残留 | 否 |
+| `wbclean plugins --format json` | 插件占用（机器可读） | 否 |
 | `wbclean report` | 生成诊断报告 | 否 |
 | `wbclean backup` | 备份数据库 | 否 |
 | `wbclean clean` | 清理空壳条目 | **是** |
@@ -314,6 +315,7 @@ wbclean cache --clean --deep     # 连历史回滚数据一起清
 
 # 插件治理
 wbclean plugins                        # 看占用，按插件分组
+wbclean plugins --format json          # 机器可读（AI / 脚本用，见下节）
 wbclean plugins --clean --dry-run      # 预览要删的旧版本
 wbclean plugins --clean                # 清掉全部旧版本残留（回收最多）
 wbclean plugins --clean --only mcp-miora,workbuddy-docx   # 只清这两个
@@ -440,6 +442,30 @@ wbclean plugins --purge wecom-unified --purge-source
 
 删源不影响已装插件，但重装时要重新下载。`--purge-source` 必须配合 `--purge` 用，
 单给不会生效。
+
+#### 机器可读输出（`--format json`）
+
+给 AI 助手和脚本用。`report --format json` 里**没有**插件数据，这块得单独取：
+
+```bash
+wbclean plugins --format json | jq '.summary.bytes_reclaimable'
+```
+
+顶层字段（`tool` / `version` / `build` / `generated_at`）与 `report --format json`
+一致，一份解析逻辑能吃两个命令。
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `summary.plugins` / `summary.versions` | 插件数 / 版本目录总数 |
+| `summary.live` / `orphan` / `stale` | 三态各自的版本数 |
+| `summary.bytes_live` | 在用版本占用 |
+| `summary.bytes_reclaimable` | 可清理占用（`orphan` + `stale`，**不含在用版本**） |
+| `plugins[].versions[].state` | `live` / `orphan` / `stale` |
+| `plugins[].versions[].orphan_marker` | 应用打的 `.orphaned_at` 内容，没有则 `null` |
+| `marketplace_sources[]` | 市场源副本占用（`--purge-source` 可删的那部分） |
+
+`--format json` 只用于查看，和 `--clean` / `--disable` / `--enable` / `--purge`
+同用会直接报错退出 —— 不给「以为只是看一眼、其实已经删了」留口子。
 
 ### 自定义数据目录
 
@@ -773,6 +799,9 @@ A：`scan` 数的是数据库里的记录，侧边栏可能只显示当前挂着
      疑似离线条目（workspaces.suspect）
    - 缓存和日志占了多少（disk 里的各项）
    - suggestions 里有没有需要我先处理的警告
+
+   再跑 `wbclean plugins --format json`，告诉我插件旧版本残留占了多少
+   （summary.bytes_reclaimable），以及哪些插件的 versions[].state 不是 live。
 
 2. 根据报告告诉我「能清什么、能省多少空间」，给出建议顺序。
    如果有疑似离线条目，明确提醒我：可能是外置盘没插，清之前先插上盘重跑一次 scan。
