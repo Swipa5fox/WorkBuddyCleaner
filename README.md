@@ -267,10 +267,12 @@ wbclean.bat clean --dry-run →  等同 wbclean clean --dry-run
 | `wbclean report` | 生成诊断报告 | 否 |
 | `wbclean backup` | 备份数据库 | 否 |
 | `wbclean clean` | 清理空壳条目 | **是** |
+| `wbclean clean --only <关键词>` | 只清理名称或路径匹配关键词的条目 | **是** |
 | `wbclean clean --orphans` | 清理不属于任何工作空间的孤儿历史目录 | **是** |
 | `wbclean clean --metadata-only` | 清理仅元数据目录（连本地目录一起删） | **是** |
 | `wbclean cache --clean` | 清理缓存与日志 | **是** |
 | `wbclean plugins --clean` | 清理插件旧版本残留 | 否 |
+| `wbclean plugins --clean-sources` | 删除市场源副本（不动已装插件） | 否 |
 | `wbclean plugins --disable` | 禁用插件（不删文件） | 否 |
 | `wbclean restore` | 从备份还原 | **是** |
 | `wbclean menu` | 交互式菜单 | 视所选命令 |
@@ -304,6 +306,7 @@ wbclean clean --history          # 同时删除空壳项目的会话历史文件
 wbclean clean --orphans          # 同时删除孤儿历史目录（见下节）
 wbclean clean --force            # 连「疑似离线」的条目一起清（确认目录真删了再用）
 wbclean clean --sessions         # 额外清理全部已软删除的会话记录
+wbclean clean --only 2026-10     # 只清名称或路径匹配关键词的条目（多个用逗号分隔）
 wbclean clean --yes              # 跳过交互确认（谨慎）
 
 # 清理缓存
@@ -319,6 +322,8 @@ wbclean plugins --format json          # 机器可读（AI / 脚本用，见下�
 wbclean plugins --clean --dry-run      # 预览要删的旧版本
 wbclean plugins --clean                # 清掉全部旧版本残留（回收最多）
 wbclean plugins --clean --only mcp-miora,workbuddy-docx   # 只清这两个
+wbclean plugins --clean-sources --dry-run  # 预览要删的市场源副本
+wbclean plugins --clean-sources        # 删市场源副本（不动已装插件）
 wbclean plugins --disable mcp-miora    # 禁用插件，不删文件
 wbclean plugins --enable mcp-miora     # 重新启用
 wbclean plugins --purge mcp-miora      # 禁用并删除缓存
@@ -428,20 +433,22 @@ wbclean plugins --purge wecom-unified --purge-source   # 连市场源副本一�
 > 从安装包里重新部署回来 —— 这是应用自身行为，`--disable` 的标记会保留并继续生效，
 > 但 `--purge` 删掉的目录可能会重新出现。想彻底不用，靠的是禁用标记，不是删文件。
 
-#### 市场源副本（`--purge-source`）
+#### 市场源副本（`--clean-sources`）
 
 自定义市场装进来时，整包 zip 会被解到 `plugins/marketplaces/<市场>/` 当「源」，
 装好的版本另有一份在 `plugins/cache/`。**同一个插件在磁盘上存了两份**，
 而源里通常还带着全平台二进制。实测 `workbuddy-wecom-unified` 的源光 `bin/`
-就有 41 MB（darwin/linux/win 五套）。
+就有 41 MB（darwin/linux/win 五套）；整台机器市场源副本合计能到 **100 MB 以上**，
+比旧版本残留大一个数量级。
 
 ```bash
-wbclean plugins                         # 只读模式下会列出各市场源占用
-wbclean plugins --purge wecom-unified --purge-source
+wbclean plugins --clean-sources --dry-run   # 预览要删的市场源副本
+wbclean plugins --clean-sources             # 只删源副本
 ```
 
-删源不影响已装插件，但重装时要重新下载。`--purge-source` 必须配合 `--purge` 用，
-单给不会生效。
+只删市场源，**不动已装插件、不动启用状态**，删完插件照常可用，重装时才需要重新下载。
+`--purge wecom-unified --purge-source` 仍然可用（禁用并删缓存时顺带删源），
+但只是想把冗余的源清掉，不需要卸载插件。
 
 #### 机器可读输出（`--format json`）
 
@@ -460,12 +467,14 @@ wbclean plugins --format json | jq '.summary.bytes_reclaimable'
 | `summary.live` / `orphan` / `stale` | 三态各自的版本数 |
 | `summary.bytes_live` | 在用版本占用 |
 | `summary.bytes_reclaimable` | 可清理占用（`orphan` + `stale`，**不含在用版本**） |
+| `summary.bytes_marketplace_sources` | 市场源副本占用（`--clean-sources` 可删的那部分） |
+| `summary.bytes_reclaimable_total` | 以上两项之和（`--clean` 与 `--clean-sources` 清完的总回收量） |
 | `plugins[].versions[].state` | `live` / `orphan` / `stale` |
 | `plugins[].versions[].orphan_marker` | 应用打的 `.orphaned_at` 内容，没有则 `null` |
-| `marketplace_sources[]` | 市场源副本占用（`--purge-source` 可删的那部分） |
+| `marketplace_sources[]` | 市场源副本占用（每个市场的字节数） |
 
-`--format json` 只用于查看，和 `--clean` / `--disable` / `--enable` / `--purge`
-同用会直接报错退出 —— 不给「以为只是看一眼、其实已经删了」留口子。
+`--format json` 只用于查看，和 `--clean` / `--clean-sources` / `--disable` /
+`--enable` / `--purge` 同用会直接报错退出 —— 不给「以为只是看一眼、其实已经删了」留口子。
 
 ### 自定义数据目录
 

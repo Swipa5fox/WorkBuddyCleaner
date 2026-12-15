@@ -1193,8 +1193,16 @@ def make_backup(tag="auto", db_path=None):
     """用 SQLite 在线备份 API 生成一致性快照。应用运行中也可用。"""
     src_path = db_path or DB_PATH
     timestamp = time.strftime("%Y%m%d-%H%M%S")
+    # 同一秒内连做两次备份（比如 clean 之后马上 restore，restore 会先另存
+    # 当前状态）时目录名会撞上。原来 exist_ok=True 直接把上一份备份的库
+    # 覆盖掉 —— 最坏情况是 restore 把「还原前状态」写进了正在用的那份备份，
+    # 还原变成空操作。撞名就加序号，绝不覆盖已有备份。
     dest_dir = os.path.join(backup_root(), timestamp)
-    os.makedirs(dest_dir, exist_ok=True)
+    n = 2
+    while os.path.exists(dest_dir):
+        dest_dir = os.path.join(backup_root(), "%s-%d" % (timestamp, n))
+        n += 1
+    os.makedirs(dest_dir)
 
     dest_db = os.path.join(dest_dir, os.path.basename(src_path))
     src = open_ro(src_path)
@@ -1377,6 +1385,25 @@ def cmd_clean(args):
         print("  孤儿历史目录 %d 个，共 %s"
               % (len(dead_orphans),
                  human_size(sum(o["size"] for o in dead_orphans))))
+
+    # --only：按名称 / 路径子串收窄清理范围。命令行原本只有「全删」或「不动」
+    # 两条路，想只清其中一条只能走交互菜单 —— 在「宁可少删」的原则下是个缺口。
+    only = getattr(args, "only", None)
+    if only:
+        keywords = [k.strip().lower() for k in only.split(",") if k.strip()]
+        if not keywords:
+            die("--only 需要至少一个非空关键词")
+        all_targets = targets
+        targets = [t for t in targets
+                   if any(k in t["name"].lower() or k in t["path"].lower()
+                          for k in keywords)]
+        dead_orphans = [o for o in dead_orphans
+                        if any(k in o["name"].lower() for k in keywords)]
+        if not targets and not dead_orphans:
+            die("--only %s 没有匹配到任何可清理条目（候选 %d 条工作空间）"
+                % (only, len(all_targets)))
+        print("  按 --only 过滤：工作空间匹配 %d / %d 条"
+              % (len(targets), len(all_targets)))
 
     if not targets and not (args.sessions and data["total_soft_sessions"]) \
             and not dead_orphans:
@@ -2374,6 +2401,7 @@ def build_plugins_report(rows, summary, cache_dir):
         if size > 0:
             sources.append({"marketplace": mp, "bytes": size})
 
+    source_bytes = sum(s["bytes"] for s in sources)
     return {
         "tool": "wbclean",
         "version": VERSION,
@@ -2390,6 +2418,12 @@ def build_plugins_report(rows, summary, cache_dir):
                             + summary["stale_size"]),
             "bytes_live": summary["live_size"],
             "bytes_reclaimable": summary["orphan_size"] + summary["stale_size"],
+            # 市场源副本单独计量：它们不在 cache 里，删法也不同
+            # （--clean-sources），混进 bytes_reclaimable 会让调用方
+            # 以为 --clean 就能清掉。
+            "bytes_marketplace_sources": source_bytes,
+            "bytes_reclaimable_total": (summary["orphan_size"]
+                                        + summary["stale_size"] + source_bytes),
         },
         "plugins": plugins,
         "marketplace_sources": sources,
@@ -2484,14 +2518,27 @@ def cmd_plugins(args):
     if getattr(args, "format", "text") == "json":
         # JSON 只描述状态。和写操作混用会让人以为「只是看一眼」，
         # 实际已经删了东西 —— 直接拒绝，别给歧义留口子。
-        write_flags = [n for n in ("clean", "disable", "enable", "purge")
-                       if getattr(args, n, None)]
+        flag_names = (("clean", "--clean"), ("disable", "--disable"),
+                      ("enable", "--enable"), ("purge", "--purge"),
+                      ("clean_sources", "--clean-sources"))
+        write_flags = [label for dest, label in flag_names
+                       if getattr(args, dest, None)]
         if write_flags:
             die("--format json 只用于查看，不能与 %s 同用"
-                % " / ".join("--" + n for n in write_flags))
+                % " / ".join(write_flags))
         print(json.dumps(build_plugins_report(rows, summary, root),
                          ensure_ascii=False, indent=2))
         return
+
+    # 市场源清理不依赖缓存里有没有版本：只要 marketplaces/ 下有内容就能清，
+    # 所以放在「rows 为空」的提前返回之前。
+    if getattr(args, "clean_sources", False):
+        if args.clean:
+            die("--clean-sources 不能与 --clean 同用（分两步：先清旧版本，再清市场源）")
+        if (getattr(args, "disable", None) or getattr(args, "enable", None)
+                or getattr(args, "purge", None)):
+            die("--clean-sources 不能与 --disable / --enable / --purge 同用")
+        return _cmd_plugins_clean_sources(args, rows)
 
     if not rows:
         print()
@@ -2568,12 +2615,18 @@ def cmd_plugins(args):
                 print("    %-44s %10s" % (mp, human_size(size)))
 
         print()
+        src_total = sum(size for _mp, size in sources)
         print("  可释放：%s（旧版本残留）" % human_size(
             summary["orphan_size"] + summary["stale_size"]))
+        if src_total:
+            print("  另有 %s（市场源副本，与缓存重复，可用 --clean-sources 清理）"
+                  % human_size(src_total))
         print()
         print("  " + C_B + "常用命令" + C_0)
         print("    wbclean plugins --clean --dry-run      先看会删什么")
         print("    wbclean plugins --clean                清掉全部旧版本残留")
+        print("    wbclean plugins --clean-sources --dry-run  预览要删的市场源副本")
+        print("    wbclean plugins --clean-sources        删市场源副本（不动已装插件）")
         print("    wbclean plugins --disable mcp-miora    禁用某个插件")
         print("    wbclean plugins --enable mcp-miora     重新启用")
         print("    wbclean plugins --purge mcp-miora      禁用并删除它的缓存")
@@ -2685,6 +2738,77 @@ def resolve_plugin_key(rows, name):
                          % (name, "、".join(matches)))
     # 缓存里没有但清单里登记过的情况也允许改设置
     return None
+
+
+def _cmd_plugins_clean_sources(args, rows):
+    """只删市场源副本（marketplaces/<市场>），保留已装插件与启用状态。
+
+    市场源是安装插件时解出来的整包内容（含全平台二进制），与 plugins/cache
+    里的在用版本重复。以前想删它只能 `--purge <插件> --purge-source`，而那会
+    连带禁用插件、删掉缓存 —— 为了 100 多 MB 的冗余副本把插件卸了，代价不对等。
+    这里只删源副本：已装插件照常可用，重装时才需要重新下载。
+    """
+    market_root = os.path.join(plugins_root(), "marketplaces")
+    sources = []
+    if os.path.isdir(market_root):
+        for mp in sorted(os.listdir(market_root)):
+            p = os.path.join(market_root, mp)
+            if not os.path.isdir(p):
+                continue
+            size = entry_size(p)
+            if size > 0:
+                sources.append((mp, p, size))
+
+    print()
+    hr("═")
+    print(C_B + "  清理市场源副本" + C_0)
+    hr("═")
+    print("\n  市场源目录 %s%s%s" % (C_DIM, market_root, C_0))
+
+    if not sources:
+        print("\n  " + C_OK + "没有市场源副本需要清理。" + C_0 + "\n")
+        return
+
+    sources.sort(key=lambda x: -x[2])
+    total = sum(s for _m, _p, s in sources)
+    print("\n  将删除 %d 个市场源副本：" % len(sources))
+    for mp, _p, size in sources:
+        print("    %-44s %10s" % (mp, human_size(size)))
+    print("    %s %10s" % ("─" * 44, "─" * 8))
+    print("    %-44s %10s" % ("合计", human_size(total)))
+    print("    " + C_DIM + "只删市场源，不动已装插件和启用状态；"
+          "重装时需重新下载。" + C_0)
+
+    if args.dry_run:
+        print("\n" + C_WARN + "[预览模式] 未删除任何内容。" + C_0 + "\n")
+        return
+
+    require_files_released([p for _m, p, _s in sources], what="市场源目录")
+
+    if not args.yes:
+        print()
+        try:
+            answer = input("  输入 yes 执行，其他任意键取消: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\n  已取消。\n")
+            return
+        if answer != "yes":
+            print("\n  已取消，未做任何修改。\n")
+            return
+
+    removed, freed = 0, 0
+    for mp, p, size in sources:
+        try:
+            remove_plugin_version(p, market_root)
+            freed += size
+            removed += 1
+            print("    " + C_OK + "- %s (%s)" % (mp, human_size(size)) + C_0)
+        except (OSError, IOError) as e:
+            print("    " + C_WARN + "跳过 %s：%s" % (mp, e) + C_0)
+    print("\n  " + C_OK + "已删除 %d 个市场源副本，释放 %s。"
+          % (removed, human_size(freed)) + C_0)
+    print("  " + C_DIM + "应用若在本会话重部署，源副本会重新出现。"
+          + C_0 + "\n")
 
 
 def _cmd_plugins_toggle(args, rows):
@@ -2985,6 +3109,9 @@ def build_parser():
                          " 等隐藏元数据，无实际文件；本地目录将一并删除）")
     sp.add_argument("--sessions", action="store_true",
                     help="额外清理所有已软删除的会话记录（含正常项目的）")
+    sp.add_argument("--only", metavar="关键词",
+                    help="只清理名称或路径匹配关键词的条目"
+                         "（不区分大小写，多个关键词用逗号分隔）")
     sp.set_defaults(func=cmd_clean)
 
     sp = sub.add_parser("backup", help="备份数据库（只读，可随时执行）")
@@ -3030,6 +3157,9 @@ def build_parser():
                     help="禁用插件并删除它的缓存目录（可重复）")
     sp.add_argument("--purge-source", action="store_true",
                     help="配合 --purge：连市场源副本（marketplaces/）一起删")
+    sp.add_argument("--clean-sources", action="store_true",
+                    help="只删市场源副本（marketplaces/ 下的解包内容），"
+                         "不影响已装插件；重装时需重新下载")
     sp.add_argument("--dry-run", action="store_true", help="只预览，不写入")
     sp.add_argument("--yes", action="store_true", help="跳过交互确认")
     sp.set_defaults(func=cmd_plugins)
