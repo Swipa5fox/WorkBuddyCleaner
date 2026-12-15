@@ -1656,17 +1656,296 @@ class PluginJsonOutputTests(unittest.TestCase):
         self._version("mkt", "demo", "1.0.0", size=10, orphaned=True)
         self._manifest({})
 
-        for flag in ("clean", "disable", "enable", "purge"):
+        for flag in ("clean", "disable", "enable", "purge", "clean_sources"):
             with self.subTest(flag=flag):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     with self.assertRaises(SystemExit) as cm:
-                        mod.cmd_plugins(self._args(**{flag: True if flag == "clean" else ["x"]}))
+                        mod.cmd_plugins(self._args(**{
+                            flag: True if flag in ("clean", "clean_sources") else ["x"]}))
                 self.assertNotEqual(cm.exception.code, 0)
                 self.assertIn("只用于查看", buf.getvalue())
 
         self.assertTrue(os.path.isdir(os.path.join(self.cache, "mkt", "demo", "1.0.0")),
                         "报错了却把目录删了 —— 护栏顺序错了")
+
+    def test_marketplace_source_bytes_counted_separately(self):
+        """市场源不在 cache 里，体积要单独计量，不能混进 --clean 可清理量。"""
+        self._version("mkt", "demo", "2.0.0", size=100)
+        self._manifest({"demo@mkt": "2.0.0"})
+        src = os.path.join(self.tmp, "plugins", "marketplaces", "mkt", "p")
+        os.makedirs(src, exist_ok=True)
+        with open(os.path.join(src, "bin.bin"), "wb") as f:
+            f.write(b"\0" * 256)
+
+        d = self._run()
+        s = d["summary"]
+        self.assertEqual(len(d["marketplace_sources"]), 1)
+        self.assertEqual(s["bytes_marketplace_sources"],
+                         d["marketplace_sources"][0]["bytes"])
+        self.assertGreater(s["bytes_marketplace_sources"], 0)
+        self.assertEqual(s["bytes_reclaimable"], 0,
+                         "市场源不是 --clean 能清的，不能混进口径")
+        self.assertEqual(s["bytes_reclaimable_total"],
+                         s["bytes_reclaimable"] + s["bytes_marketplace_sources"])
+
+
+class CleanOnlyFilterTests(unittest.TestCase):
+    """`clean --only` —— 命令行也能只清指定的那几条，不必全删或全不动。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wbonly")
+        self.db = os.path.join(self.tmp, "t.db")
+        # 父目录必须在（缺的是叶子目录），否则条目会被判成「疑似离线」而不是空壳
+        os.makedirs(os.path.join(self.tmp, "gone"))
+        conn = sqlite3.connect(self.db)
+        conn.executescript(SCHEMA_SQL)
+        for name, opened in (("alpha-2026", 1), ("beta-2026", 2), ("gamma", 3)):
+            conn.execute("INSERT INTO workspaces VALUES (?, ?)",
+                         (os.path.join(self.tmp, "gone", name), opened))
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _args(self, **over):
+        from types import SimpleNamespace
+        base = dict(db=self.db, dry_run=True, yes=False, history=False,
+                    sessions=False, orphans=False, force=False,
+                    metadata_only=False, only=None)
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def _run(self, **over):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mod.cmd_clean(self._args(**over))
+        return buf.getvalue()
+
+    def test_only_narrows_targets(self):
+        out = self._run(only="alpha")
+        self.assertIn("alpha-2026", out)
+        self.assertNotIn("beta-2026", out)
+        self.assertIn("将删除 1 条", out)
+        self.assertIn("匹配 1 / 3", out)
+
+    def test_only_matches_case_insensitively(self):
+        out = self._run(only="BETA")
+        self.assertIn("beta-2026", out)
+        self.assertIn("将删除 1 条", out)
+
+    def test_only_accepts_multiple_keywords(self):
+        out = self._run(only="alpha, gamma")
+        self.assertIn("alpha-2026", out)
+        self.assertIn("gamma", out)
+        self.assertNotIn("beta-2026", out)
+        self.assertIn("将删除 2 条", out)
+
+    def test_only_without_match_exits_nonzero(self):
+        """匹配不到必须报错退出，不能静默返回「没有可清的内容」。"""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                mod.cmd_clean(self._args(only="nothing-matches"))
+        self.assertNotEqual(cm.exception.code, 0)
+        self.assertIn("没有匹配到", buf.getvalue())
+
+
+class MarketplaceCleanSourcesTests(unittest.TestCase):
+    """`plugins --clean-sources` —— 只删市场源副本，不动已装插件和设置。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.orig_home = mod.APP_HOME
+        mod.APP_HOME = self.tmp
+        self.root = os.path.join(self.tmp, "plugins")
+        self.cache = os.path.join(self.root, "cache")
+        self.markets = os.path.join(self.root, "marketplaces")
+        vdir = os.path.join(self.cache, "mkt", "demo", "1.0.0")
+        os.makedirs(vdir)
+        with open(os.path.join(vdir, "f"), "w") as f:
+            f.write("cache")
+        for mp, size in (("mkt-a", 128), ("mkt-b", 64)):
+            d = os.path.join(self.markets, mp, "plugin")
+            os.makedirs(d)
+            with open(os.path.join(d, "bin.bin"), "wb") as f:
+                f.write(b"\0" * size)
+        self.installed = os.path.join(self.root, "installed_plugins.json")
+        with open(self.installed, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "plugins": {}}, f)
+
+    def tearDown(self):
+        mod.APP_HOME = self.orig_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _args(self, **over):
+        from types import SimpleNamespace
+        base = dict(format="text", clean=False, clean_sources=True,
+                    disable=None, enable=None, purge=None, only=None,
+                    dry_run=True, yes=False, skip_process_check=False)
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def _run(self, **over):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mod.cmd_plugins(self._args(**over))
+        return buf.getvalue()
+
+    def test_dry_run_lists_sources_and_deletes_nothing(self):
+        out = self._run(dry_run=True)
+        self.assertIn("mkt-a", out)
+        self.assertIn("mkt-b", out)
+        self.assertIn("预览模式", out)
+        self.assertEqual(sorted(os.listdir(self.markets)), ["mkt-a", "mkt-b"])
+
+    def test_clean_sources_removes_only_sources(self):
+        out = self._run(dry_run=False, yes=True)
+        self.assertFalse(os.path.exists(os.path.join(self.markets, "mkt-a")))
+        self.assertFalse(os.path.exists(os.path.join(self.markets, "mkt-b")))
+        self.assertTrue(os.path.isdir(
+            os.path.join(self.cache, "mkt", "demo", "1.0.0")),
+            "只删市场源，不能动已装插件缓存")
+        self.assertTrue(os.path.exists(self.installed))
+        self.assertIn("已删除 2 个市场源副本", out)
+
+    def test_refuses_to_mix_with_other_write_flags(self):
+        with self.assertRaises(SystemExit):
+            self._run(dry_run=True, clean=True)
+        for flag in ("disable", "enable", "purge"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(SystemExit):
+                    self._run(dry_run=True, **{flag: ["demo"]})
+
+
+class BackupCollisionTests(unittest.TestCase):
+    """同一秒内连做两次备份不能互相覆盖。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.orig_home = mod.APP_HOME
+        mod.APP_HOME = self.tmp
+        self.db = os.path.join(self.tmp, "workbuddy.db")
+        conn = sqlite3.connect(self.db)
+        conn.executescript(SCHEMA_SQL)
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        mod.APP_HOME = self.orig_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_same_second_backups_get_distinct_dirs(self):
+        from unittest import mock
+        with mock.patch.object(mod.time, "strftime", return_value="20260101-000000"):
+            d1, _ = mod.make_backup(tag="first", db_path=self.db)
+            d2, _ = mod.make_backup(tag="second", db_path=self.db)
+        self.assertNotEqual(d1, d2, "同一秒的两次备份撞目录了，后一份会覆盖前一份")
+        self.assertTrue(os.path.exists(os.path.join(d1, "workbuddy.db")))
+        self.assertTrue(os.path.exists(os.path.join(d2, "workbuddy.db")))
+
+
+class EndToEndCleanRestoreTests(unittest.TestCase):
+    """完整闭环：真实 SQLite 文件 → clean --yes → 自动备份 → restore → 数据回来。
+
+    其它测试都在内存库或 dry-run 上打转。这里走真实子进程、真实文件、真实备份
+    目录，验的是「有备份」之外的另一半：备份真的能还原成可用的库。
+    在 Windows / macOS 上走启动器（.bat / .command）而不是直接调 Python，
+    顺带在 CI 的 Windows runner 上真跑一次完整的删除 + 还原。
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="wb-e2e-")
+        self.home = os.path.join(self.root, "apphome")
+        os.makedirs(self.home)
+        self.db = os.path.join(self.home, "workbuddy.db")
+        self.backup_root = os.path.join(self.root, "WorkBuddy清理备份")
+
+        self.alive_dir = os.path.join(self.root, "alive-project")
+        os.makedirs(self.alive_dir)
+        with open(os.path.join(self.alive_dir, "notes.txt"), "w") as f:
+            f.write("keep me")
+        self.dead_dir = os.path.join(self.root, "gone-project")
+
+        conn = sqlite3.connect(self.db)
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("INSERT INTO workspaces VALUES (?, ?)", (self.alive_dir, 200))
+        conn.execute("INSERT INTO workspaces VALUES (?, ?)", (self.dead_dir, 100))
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                     ("s-alive", self.alive_dir, "active", None))
+        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                     ("s-dead-soft", self.dead_dir, "deleted", 111))
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _run_cli(self, *args):
+        repo = os.path.dirname(HERE)
+        if mod.IS_WIN:
+            cmd = ["cmd", "/c", os.path.join(repo, "wbclean.bat")]
+        elif mod.IS_MAC:
+            cmd = [os.path.join(repo, "wbclean.command")]
+        else:
+            cmd = [sys.executable, SRC]
+        cmd += ["--app-home", self.home] + list(args)
+        proc = subprocess.run(cmd, cwd=repo, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=180)
+        return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+    def _rows(self, table):
+        conn = sqlite3.connect(self.db)
+        try:
+            return conn.execute("SELECT * FROM %s ORDER BY 1" % table).fetchall()
+        finally:
+            conn.close()
+
+    def test_clean_backup_restore_roundtrip(self):
+        if mod.app_is_running(self.db):
+            self.skipTest("WorkBuddy 正在运行，写操作会被安全护栏拦下")
+
+        rc, out = self._run_cli("clean", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("完成", out)
+
+        # 删除生效：空壳工作空间和它下面的软删会话都没了，正常的一条没动
+        self.assertEqual([r[0] for r in self._rows("workspaces")],
+                         [self.alive_dir])
+        self.assertEqual([r[0] for r in self._rows("sessions")], ["s-alive"])
+
+        # 自动备份确实落盘
+        self.assertTrue(os.path.isdir(self.backup_root), out)
+        backups = sorted(os.listdir(self.backup_root))
+        self.assertEqual(len(backups), 1, backups)
+        bdir = os.path.join(self.backup_root, backups[0])
+        for fn in ("workbuddy.db", "deleted.json", "meta.json"):
+            self.assertTrue(os.path.exists(os.path.join(bdir, fn)),
+                            "备份目录缺 %s" % fn)
+
+        # 还原：数据完整回来
+        rc, out = self._run_cli("restore", backups[0], "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("还原完成", out)
+
+        self.assertEqual(sorted(r[0] for r in self._rows("workspaces")),
+                         sorted([self.alive_dir, self.dead_dir]))
+        self.assertEqual(sorted(r[0] for r in self._rows("sessions")),
+                         ["s-alive", "s-dead-soft"])
+
+        # 还原后的库必须通过完整性检查
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(
+                conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        finally:
+            conn.close()
+
+        # restore 动手前把「还原前状态」也存了一份，误还原还能退回去
+        self.assertEqual(len(os.listdir(self.backup_root)), 2,
+                         "还原前必须先把当前状态另存一份")
 
 
 if __name__ == "__main__":
